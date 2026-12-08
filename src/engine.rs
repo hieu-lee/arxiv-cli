@@ -62,6 +62,41 @@ async fn fetch_rows(net: &Net, built: &query::Built, start: usize, max: usize, m
 /// Pages already fetched by the current search pass, by aligned start offset.
 type Memo = std::collections::HashMap<usize, (Vec<Paper>, usize)>;
 
+async fn alternate_ids(net: &Net, ids: &[String]) -> Result<Vec<Paper>, String> {
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    let mut succeeded = false;
+    match crate::fallback::ids(net, ids).await {
+        Ok(papers) => {
+            succeeded = true;
+            found = papers;
+        }
+        Err(e) => errors.push(format!("OpenAlex: {e}")),
+    }
+    let have: HashSet<&str> = found.iter().map(|p| p.id.as_str()).collect();
+    let remaining: Vec<String> = ids.iter().filter(|id| !have.contains(id.as_str())).cloned().collect();
+    if !remaining.is_empty() {
+        match crate::datacite::ids(net, &remaining).await {
+            Ok(papers) => {
+                succeeded = true;
+                found.extend(papers);
+            }
+            Err(e) => errors.push(format!("DataCite: {e}")),
+        }
+    }
+    if !succeeded {
+        return Err(errors.join("; "));
+    }
+    let have: HashSet<&str> = found.iter().map(|p| p.id.as_str()).collect();
+    let missing: Vec<&str> = ids.iter().filter(|id| !have.contains(id.as_str())).map(String::as_str).collect();
+    if !missing.is_empty() {
+        // arXiv itself failed: an id the alternates lack may simply not be indexed yet, not be unknown
+        let why = if errors.is_empty() { "not found in OpenAlex or DataCite".to_string() } else { errors.join("; ") };
+        net.degrade(format!("metadata unavailable for {} id(s): {} ({why})", missing.len(), missing.join(",")));
+    }
+    Ok(found)
+}
+
 /// Metadata for exact ids, order preserved, unknown ids skipped. Served from the per-paper store when
 /// possible (no API call); the rest is fetched in batched `id_list` calls and stored. When arXiv is
 /// unavailable, stale stored entries answer instead.
@@ -81,6 +116,35 @@ pub async fn fetch_ids(net: &Net, ids: &[String]) -> Result<Vec<Paper>, String> 
     if !missing.is_empty() && net.via == crate::net::Via::Oa {
         // OpenAlex only: never ask arXiv
         have.extend(crate::fallback::ids(net, &missing).await?.into_iter().map(|p| (p.id.clone(), p)));
+    } else if !missing.is_empty() && net.via == crate::net::Via::Dc {
+        let outage = match crate::datacite::ids(net, &missing).await {
+            Ok(papers) => {
+                have.extend(papers.into_iter().map(|p| (p.id.clone(), p)));
+                None
+            }
+            Err(e) if crate::net::is_net_err(&e) => Some(e),
+            Err(e) => return Err(e),
+        };
+        // ids DataCite did not supply (outage, a failed later batch, or lag): stored entries still answer
+        let mut still: Vec<&String> = Vec::new();
+        let absent: Vec<&String> = missing.iter().filter(|id| !have.contains_key(*id)).collect();
+        for id in absent {
+            match pstore::get(net, id, false) {
+                Some(p) => {
+                    net.degrade(format!("{id}: stale cached metadata (DataCite unavailable or incomplete)"));
+                    have.insert(id.clone(), p);
+                }
+                None => still.push(id),
+            }
+        }
+        if let Some(e) = outage {
+            if still.len() == missing.len() && have.is_empty() {
+                return Err(e);
+            }
+            if !still.is_empty() {
+                net.degrade(format!("{} id(s) unavailable (DataCite): {}", still.len(), still.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")));
+            }
+        }
     } else if !missing.is_empty() {
         let mut fetched: Result<(), String> = Ok(());
         for chunk in missing.chunks(ID_CHUNK) {
@@ -123,8 +187,8 @@ pub async fn fetch_ids(net: &Net, ids: &[String]) -> Result<Vec<Paper>, String> 
                 }
             }
             if !still.is_empty() {
-                let oa = if matches!(net.via, crate::net::Via::Auto | crate::net::Via::Cache) { crate::fallback::ids(net, &still).await } else { Err("other sources disabled by --via".to_string()) };
-                match oa {
+                let alternate = if matches!(net.via, crate::net::Via::Auto | crate::net::Via::Cache) { alternate_ids(net, &still).await } else { Err("other sources disabled by --via".to_string()) };
+                match alternate {
                     Ok(ps) => have.extend(ps.into_iter().map(|p| (p.id.clone(), p))),
                     Err(oe) => {
                         if have.is_empty() {
@@ -149,6 +213,9 @@ pub async fn enrich(net: &Net, papers: &mut [Paper], insts: bool, msc: bool) -> 
     }
     if msc && net.via == crate::net::Via::Oa {
         return Err("--msc / msc field need arxiv.org abs pages, which --via oa never fetches".into());
+    }
+    if net.via == crate::net::Via::Dc && papers.iter().any(|p| (insts && p.enriched & 1 == 0) || (msc && p.enriched & 2 == 0)) {
+        return Err("institution and MSC enrichment needs other sources, which --via dc never fetches".into());
     }
     // institutions: one OpenAlex request covers 50 papers, so ask it first and scrape arxiv.org pages
     // only for the papers it does not know (or knows without affiliations)
@@ -285,16 +352,22 @@ pub fn sort_local(papers: &mut [Paper], sort_by: &str, order: &str) {
 pub const MAX_ROWS: usize = 30_000;
 
 /// Run a search as described by `a`. arXiv first (cache, aligned pages, stale entries on outage); when it
-/// is unavailable and the query is expressible, OpenAlex answers instead (`--via oa` forces that).
+/// is unavailable, OpenAlex or DataCite answer supported queries instead.
 pub async fn search(net: &Net, a: &Args) -> Result<Found, String> {
     use crate::net::Via;
     if net.via == Via::Oa {
         return crate::fallback::search(net, a).await;
     }
+    if net.via == Via::Dc {
+        return crate::datacite::search(net, a).await;
+    }
     match search_arxiv(net, a).await {
         Err(e) if crate::net::is_net_err(&e) && matches!(net.via, Via::Auto | Via::Cache) => match crate::fallback::search(net, a).await {
             Ok(f) => Ok(f),
-            Err(fe) => Err(format!("{e}; no fallback possible: {fe}")),
+            Err(oe) => match crate::datacite::search(net, a).await {
+                Ok(f) => Ok(f),
+                Err(de) => Err(format!("{e}; OpenAlex: {oe}; DataCite: {de}")),
+            },
         },
         r => r,
     }

@@ -36,7 +36,9 @@ pub async fn ids(net: &Net, ids: &[String]) -> Result<Vec<Paper>, String> {
     for chunk in ids.chunks(OA_IDS_BATCH) {
         out.extend(fetch(net, chunk).await?);
     }
-    net.degrade("metadata via OpenAlex (arXiv API unavailable): categories and author comments are missing");
+    if !out.is_empty() {
+        net.degrade("metadata via OpenAlex (arXiv API unavailable): categories and author comments are missing");
+    }
     note_truncation(net, &out);
     Ok(out)
 }
@@ -81,14 +83,14 @@ fn quote(k: &str) -> Result<String, String> {
 
 fn no_wildcards(text: &str) -> Result<(), String> {
     if text.contains(['*', '?']) {
-        return Err("OpenAlex fallback cannot evaluate arXiv wildcards (* ?)".into());
+        return Err("fallback searches cannot evaluate arXiv wildcards (* ?)".into());
     }
     Ok(())
 }
 
 /// The arXiv-style expression builder's output ("all:a AND all:\"b c\" ANDNOT all:d") as OpenAlex search
 /// syntax: `all:` dropped, phrases kept, `ANDNOT` -> `AND NOT`; any other field prefix is unsupported.
-fn oa_expr(text: &str) -> Result<String, String> {
+pub(crate) fn text_expr(text: &str) -> Result<String, String> {
     crate::query::check_negation(text)?;
     no_wildcards(text)?;
     let e = crate::query::expr("all", text);
@@ -115,7 +117,7 @@ fn oa_expr(text: &str) -> Result<String, String> {
         } else if let Some(rest) = t.strip_prefix("all:") {
             out.push(rest.to_string());
         } else if t.contains(':') && !t.starts_with('"') {
-            return Err("OpenAlex fallback cannot evaluate arXiv field prefixes (ti:, au:, cat:, ...)".into());
+            return Err("fallback searches cannot evaluate arXiv field prefixes (ti:, au:, cat:, ...)".into());
         } else {
             out.push(t);
         }
@@ -126,18 +128,18 @@ fn oa_expr(text: &str) -> Result<String, String> {
 /// Free text for OpenAlex's `search=`: the same meaning as on the arXiv path (words ANDed, quoted phrases,
 /// AND/OR/NOT/ANDNOT and parentheses); each flag's expression stays one parenthesised unit and exclusions
 /// apply to the whole.
-fn text_of(a: &Args) -> Result<Option<String>, String> {
+pub(crate) fn text_of(a: &Args) -> Result<Option<String>, String> {
     let mut units: Vec<String> = Vec::new();
     let group = |e: String| if e.contains(" OR ") { format!("({e})") } else { e };
     let plain = a.pos.join(" ");
     if !plain.trim().is_empty() {
-        let e = oa_expr(&plain)?;
+        let e = text_expr(&plain)?;
         if !e.is_empty() {
             units.push(group(e));
         }
     }
     for v in a.all("all") {
-        let e = oa_expr(v)?;
+        let e = text_expr(v)?;
         if !e.is_empty() {
             units.push(group(e));
         }
@@ -166,7 +168,7 @@ pub fn can_search(a: &Args) -> Result<(), String> {
 
 /// Does the paper's arXiv month (from its id) overlap the `since`/`until` day bounds? Month precision is
 /// all an OpenAlex-sourced paper has, so a month counts when any of its days could be inside.
-fn month_in_range(published: &str, since: Option<&str>, until: Option<&str>) -> bool {
+pub(crate) fn month_in_range(published: &str, since: Option<&str>, until: Option<&str>) -> bool {
     let Some(ym) = published.get(..7) else { return true };
     let (y, m): (i64, u32) = match (ym[..4].parse(), ym[5..].parse()) {
         (Ok(y), Ok(m)) => (y, m),

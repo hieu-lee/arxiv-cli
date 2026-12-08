@@ -24,12 +24,13 @@ pub enum Ttl {
 }
 
 /// Where data may come from (`--via`): `auto` = cache, arXiv, then fallbacks; `api` = arXiv only;
-/// `oa` = OpenAlex only; `cache` = never touch the network (stale entries allowed).
+/// `oa` = OpenAlex only; `dc` = DataCite only; `cache` = never touch the network.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Via {
     Auto,
     Api,
     Oa,
+    Dc,
     Cache,
 }
 
@@ -39,8 +40,9 @@ impl Via {
             "auto" => Ok(Via::Auto),
             "api" | "arxiv" => Ok(Via::Api),
             "oa" | "openalex" => Ok(Via::Oa),
+            "dc" | "datacite" => Ok(Via::Dc),
             "cache" | "offline" => Ok(Via::Cache),
-            o => Err(format!("bad --via {o:?} (auto|api|oa|cache)")),
+            o => Err(format!("bad --via {o:?} (auto|api|oa|dc|cache)")),
         }
     }
 }
@@ -533,7 +535,7 @@ impl Net {
     /// One network fetch with fail-fast throttling: HTTP 429 (or an outage) opens a shared cooldown and
     /// returns immediately instead of retry-hammering; callers then use stale cache or another source.
     async fn fetch(&self, url: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let cooling = |s: u64| format!("{NET_ERR} {key} is cooling down for {s}s after throttling; using cached/fallback data where possible");
+        let cooling = |s: u64| format!("{NET_ERR} {key} is cooling down for {s}s after throttling or an outage; using cached/fallback data where possible");
         if let Some(s) = self.cooldown_left(key) {
             return Err(cooling(s));
         }
@@ -582,9 +584,10 @@ impl Net {
                         }
                     } else if st.as_u16() == 404 {
                         return Ok(None);
-                    } else if st.as_u16() == 429 || (st.as_u16() == 403 && key == "www") || (st.is_server_error() && retry_after.is_some()) {
+                    } else if st.as_u16() == 429 || (st.as_u16() == 403 && (key == "www" || key == "api")) || (st.is_server_error() && retry_after.is_some()) {
                         let secs = self.trip(key, retry_after, false);
-                        return Err(format!("{NET_ERR} {shown}: HTTP {st}; {key} throttled, cooling down {secs}s"));
+                        let reason = if st.as_u16() == 403 { "access denied" } else { "throttled" };
+                        return Err(format!("{NET_ERR} {shown}: HTTP {st}; {key} {reason}, cooling down {secs}s"));
                     } else if st.is_server_error() {
                         last_err = format!("{NET_ERR} {shown}: HTTP {st}");
                     } else {
@@ -636,10 +639,16 @@ impl Net {
         }
         // the selected source is enforced here, at the one place every request passes through
         let openalex = key.contains("openalex");
+        let datacite = key == "api.datacite.org";
         let arxiv_host = key == "api" || key == "www";
-        if (self.via == Via::Oa && !openalex) || (self.via == Via::Api && !arxiv_host) {
-            let only = if self.via == Via::Oa { "OpenAlex" } else { "arXiv" };
-            return Err(format!("--via {}: {key} is not contacted (only {only} is allowed; cached copies are still used)", if self.via == Via::Oa { "oa" } else { "api" }));
+        let restricted = match self.via {
+            Via::Oa if !openalex => Some(("oa", "OpenAlex")),
+            Via::Dc if !datacite => Some(("dc", "DataCite")),
+            Via::Api if !arxiv_host => Some(("api", "arXiv")),
+            _ => None,
+        };
+        if let Some((via, only)) = restricted {
+            return Err(format!("--via {via}: {key} is not contacted (only {only} is allowed; cached copies are still used)"));
         }
         match self.fetch(url, &key).await {
             Ok(r) => {
@@ -802,6 +811,7 @@ mod tests {
     #[test]
     fn via_parses() {
         assert_eq!(Via::parse("oa"), Ok(Via::Oa));
+        assert_eq!(Via::parse("datacite"), Ok(Via::Dc));
         assert_eq!(Via::parse("offline"), Ok(Via::Cache));
         assert!(Via::parse("zzz").is_err());
     }
@@ -864,12 +874,36 @@ mod tests {
         let api = net_in(&d, &["--via", "api"]);
         let e = api.get_bytes("https://api.openalex.org/works?x=1", Ttl::Api).await.unwrap_err();
         assert!(e.contains("--via api"), "{e}");
+        let dc = net_in(&d, &["--via", "dc"]);
+        let e = dc.get_bytes("https://export.arxiv.org/api/query?id_list=1", Ttl::Api).await.unwrap_err();
+        assert!(e.contains("--via dc"), "{e}");
+        let e = dc.get_bytes("https://api.openalex.org/works?x=1", Ttl::Api).await.unwrap_err();
+        assert!(e.contains("--via dc"), "{e}");
         let e = api.get_bytes("https://api.semanticscholar.org/graph/v1/paper/arXiv:1/citations", Ttl::Doc).await.unwrap_err();
         assert!(e.contains("--via api"), "{e}");
         // cached copies of the other source are still readable
         oa.cache_put("https://arxiv.org/html/1", Some(b"cached"));
         assert_eq!(oa.get_bytes("https://arxiv.org/html/1", Ttl::Doc).await, Ok(Some(b"cached".to_vec())));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn arxiv_api_forbidden_response_opens_cooldown_for_fallbacks() {
+        let d = tmp("api-403");
+        let net = net_in(&d, &[]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 403 Forbidden\r\nRetry-After: 10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let err = net.fetch(&format!("http://{address}/"), "api").await.unwrap_err();
+        server.join().unwrap();
+        assert!(is_net_err(&err) && err.contains("HTTP 403"), "{err}");
+        assert!(net.cooldown_left("api").is_some_and(|s| (1..=11).contains(&s)));
+        let _ = fs::remove_dir_all(d);
     }
 
     #[tokio::test]

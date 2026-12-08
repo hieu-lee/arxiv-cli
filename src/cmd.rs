@@ -199,8 +199,8 @@ async fn papers_for(net: &Net, a: &Args, input: Input) -> Result<(Vec<Paper>, Op
     // explicit date ordering applies to piped / id lists too, before skip and -n
     if let Some(sort) = a.get("sort") {
         let (by, order) = query::parse_sort(sort)?;
-        if by == "lastUpdatedDate" && papers.iter().any(|p| p.partial & 1 != 0) {
-            return Err("--sort upd needs arXiv update dates, which OpenAlex-sourced papers lack (retry when arXiv is reachable)".into());
+        if by == "lastUpdatedDate" && papers.iter().any(|p| p.partial & 16 != 0) {
+            return Err("--sort upd needs update dates missing from some substitute records (retry when arXiv is reachable)".into());
         }
         engine::sort_local(&mut papers, by, order);
     }

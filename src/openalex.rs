@@ -648,7 +648,7 @@ fn journal_ref(w: &Val, loc: &Val, year: &str) -> Option<String> {
 }
 
 /// "2024-03-01T00:00:00Z" for new-style ids "2403.01234" and old-style "math/0309285" (-> 2003-09).
-fn id_month(id: &str) -> Option<String> {
+pub(crate) fn id_month(id: &str) -> Option<String> {
     let digits = match id.split_once('/') {
         Some((_, n)) => n.get(..4)?,
         None => id.split_once('.')?.0,
@@ -692,7 +692,7 @@ fn to_paper(w: &Val, id: String) -> Option<Paper> {
     // list responses carry only the first 100 authorships: then the author count and institutions are incomplete
     // (the flag may be absent from a projection, and OpenAlex caps the list at 100: a full-size list is suspect)
     let truncated = matches!(w.get("is_authors_truncated"), Some(Val::Bool(true))) || w.get("authorships").map_or(0, |a| a.items().len()) >= 100;
-    p.partial = 1 | (u8::from(truncated) << 1);
+    p.partial = 1 | 8 | 16 | (u8::from(truncated) << 1);
     // institutions count as read only when OpenAlex has some and the list is complete; otherwise the arXiv
     // page is still consulted
     // (and every listed author must have an affiliation: a missing one may be what a filter asks for)
@@ -1114,7 +1114,7 @@ mod tests {
             "authorships": [{"author": {"display_name": "A"}, "institutions": [{"display_name": "MIT"}]}],
             "locations": [{"landing_page_url": "http://arxiv.org/abs/2401.00001"}]});
         let p = one(w).unwrap();
-        assert_eq!((p.partial, p.enriched), (3, 0));
+        assert_eq!((p.partial, p.enriched), (27, 0));
         assert_eq!(p.insts, ["MIT"]);
     }
 

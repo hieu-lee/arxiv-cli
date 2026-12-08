@@ -541,6 +541,10 @@ fn join_cow<'a>(v: &'a [String], sep: &str) -> Cow<'a, str> {
     }
 }
 
+fn publication_status(p: &Paper) -> &'static str {
+    if p.is_published() { "P" } else if p.partial & 4 != 0 { "?" } else { "-" }
+}
+
 fn cell<'a>(p: &'a Paper, f: Field, o: &Fmt) -> Cow<'a, str> {
     match f {
         Field::Id => Cow::Borrowed(&p.id),
@@ -570,7 +574,7 @@ fn cell<'a>(p: &'a Paper, f: Field, o: &Fmt) -> Cow<'a, str> {
         Field::Co => p.comment.as_deref().map(collapse).unwrap_or_default(),
         Field::Jr => p.jref.as_deref().map(collapse).unwrap_or_default(),
         Field::Doi => Cow::Borrowed(p.doi.as_deref().unwrap_or("")),
-        Field::Pub => Cow::Borrowed(if p.is_published() { "P" } else { "-" }),
+        Field::Pub => Cow::Borrowed(publication_status(p)),
         Field::Q => p.venue.map(|v| qkey(v.q)).unwrap_or(Cow::Borrowed("-")),
         Field::V => Cow::Borrowed(p.venue.map(|v| v.name).unwrap_or("")),
         Field::Msc => join_cow(&p.msc, " "),
@@ -842,7 +846,7 @@ pub fn facets(ps: &[Paper], by: &[String]) -> String {
             }
             "q" => ps.iter().for_each(|p| bump(&mut m, p.venue.map(|v| qkey(v.q)).unwrap_or(Cow::Borrowed("?")))),
             "venue" => ps.iter().filter_map(|p| p.venue).for_each(|v| bump(&mut m, v.name)),
-            "pub" => ps.iter().for_each(|p| bump(&mut m, if p.is_published() { "P" } else { "-" })),
+            "pub" => ps.iter().for_each(|p| bump(&mut m, publication_status(p))),
             "inst" => ps.iter().flat_map(|p| p.insts.iter()).for_each(|i| bump(&mut m, collapse(i))),
             x => {
                 lines.push(format!("unknown facet {x:?}; valid: {FACETS}"));
@@ -1166,6 +1170,13 @@ mod tests {
         assert_eq!(initials("  Terence   Chi-Shen  Tao "), "T. C.-S. Tao");
         assert_eq!(initials("Euler"), "Euler");
         assert_eq!(initials("Ørjan Johansen"), "Ø. Johansen");
+    }
+
+    #[test]
+    fn missing_journal_metadata_is_not_reported_as_an_unpublished_paper() {
+        let p = Paper { id: "2401.12345".into(), partial: 4, ..Paper::default() };
+        assert_eq!(papers(&[p.clone()], None, &fmt(&["--fmt", "json", "--fields", "id,pub"], "")), "[{\"id\":\"2401.12345\",\"pub\":\"?\"}]");
+        assert_eq!(facets(&[p], &au(&["pub"])), "pub: ? 1");
     }
     #[test]
     fn initials_particles_and_forms() {

@@ -73,7 +73,7 @@ pub const FLAGS: &[Flag] = &[
     f("rate", None, "MS", "engine", "min gap between arXiv API calls in ms (default and floor 3000, arXiv policy)"),
     f("ttl", None, "S", "engine", "cache TTL seconds (default 3600 api / 604800 papers)"),
     f("fresh", None, "", "engine", "bypass cache reads"),
-    f("via", None, "V", "engine", "auto (default) | api | oa (OpenAlex only) | cache (offline, stale ok)"),
+    f("via", None, "V", "engine", "auto (default) | api | oa (OpenAlex) | dc (DataCite) | cache (offline)"),
     f("keep", None, "", "engine", "pipeline: also print this stage's output"),
     f("peek", None, "", "engine", "alerts: do not advance last-checked date"),
     f("qfile", None, "PATH", "engine", "extra venue TSV: name<TAB>q<TAB>aliases,;-separated"),

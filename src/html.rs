@@ -197,7 +197,7 @@ fn named_entity(name: &str) -> Option<char> {
 }
 
 /// Decode `&amp;`-style entities. Borrows when there is nothing to decode.
-fn decode_entities(s: &str) -> Cow<'_, str> {
+pub(crate) fn decode_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
         return Cow::Borrowed(s);
     }

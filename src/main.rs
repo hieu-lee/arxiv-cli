@@ -1,6 +1,7 @@
 mod args;
 mod atom;
 mod cmd;
+mod datacite;
 mod dates;
 mod engine;
 mod fallback;

@@ -40,8 +40,9 @@ pub struct Paper {
     pub insts: Vec<String>,
     /// Enrichment already attempted: bit 1 = insts, bit 2 = msc (so display never refetches).
     pub enriched: u8,
-    /// Provenance gaps of substitute sources (OpenAlex): bit 1 = no arXiv categories/comments,
-    /// bit 2 = author list (and so institutions) truncated. 0 for papers read from arXiv itself.
+    /// Provenance gaps: bit 1 = incomplete arXiv metadata, bit 2 = truncated authors,
+    /// bit 4 = journal metadata unavailable, bit 8 = approximate submission date,
+    /// bit 16 = approximate update date. 0 for arXiv records.
     pub partial: u8,
 }
 

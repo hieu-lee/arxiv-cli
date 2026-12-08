@@ -233,10 +233,13 @@ impl Filter {
     /// instead of silently treating "unknown" as "does not match".
     pub fn check_provenance(&self, p: &Paper) -> Result<(), String> {
         if p.partial & 1 != 0 && (!self.cmt.is_empty() || self.pages.is_some() || !self.pcat.is_empty() || self.preprint || self.accepted) {
-            return Err("--cmt/--pages/--pcat/--preprint/--accepted need arXiv metadata (categories, author comments) that the substitute source (OpenAlex) lacks; retry when arXiv is reachable (--via api) or use cached data (--via cache)".into());
+            return Err("--cmt/--pages/--pcat/--preprint/--accepted need arXiv metadata that the substitute source may lack; retry when arXiv is reachable (--via api) or use cached data (--via cache)".into());
         }
         if p.partial & 2 != 0 && (self.nau.is_some() || !self.au.is_empty()) {
             return Err("--nau/--au: the substitute source (OpenAlex) truncates author lists at 100".into());
+        }
+        if p.partial & 4 != 0 && (self.preprint || self.q.is_some() || !self.jn.is_empty()) {
+            return Err("--preprint/--q/--jn need journal references that DataCite lacks; retry when arXiv is reachable (--via api)".into());
         }
         Ok(())
     }
